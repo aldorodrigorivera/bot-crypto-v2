@@ -4,11 +4,13 @@ import { BINANCE_TESTNET, BINANCE_DEMO } from '../../bot.config'
 
 const CURRENT_MODE = BINANCE_DEMO ? 'demo' : BINANCE_TESTNET ? 'testnet' : 'live'
 
-const g = globalThis as { _exchange?: any; _exchangePublic?: any; _exchangeMode?: string }
+const g = globalThis as { _exchange?: any; _exchangePublic?: any; _exchangeMode?: string; _exchangeKey?: string }
 
 export function getExchange(): any {
-  // Bust cache si el modo cambió (e.g., hot reload tras cambiar bot.config.ts)
-  if (g._exchange && g._exchangeMode !== CURRENT_MODE) {
+  const currentKey = process.env.BINANCE_API_KEY ?? ''
+  // Bust cache si cambió el modo o la API key (e.g., tras rotar la key en .env.local).
+  // Sin esto, el proceso seguiría usando la key antigua hasta reiniciar por completo.
+  if (g._exchange && (g._exchangeMode !== CURRENT_MODE || g._exchangeKey !== currentKey)) {
     g._exchange = undefined
   }
 
@@ -49,6 +51,7 @@ export function getExchange(): any {
 
   g._exchange = exchange
   g._exchangeMode = CURRENT_MODE
+  g._exchangeKey = currentKey
   return exchange
 }
 

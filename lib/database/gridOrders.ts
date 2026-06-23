@@ -12,6 +12,7 @@ function toGridOrder(obj: Parse.Object): GridOrder {
     status: obj.get('status') as OrderStatus,
     filledAt: obj.get('filledAt'),
     pairedOrderId: obj.get('pairedOrderId'),
+    entryPrice: obj.get('entryPrice'),
   }
 }
 
@@ -28,6 +29,7 @@ export async function saveGridOrder(order: GridOrder): Promise<GridOrder> {
   obj.set('status', order.status)
   if (order.filledAt) obj.set('filledAt', order.filledAt)
   if (order.pairedOrderId) obj.set('pairedOrderId', order.pairedOrderId)
+  if (order.entryPrice !== undefined) obj.set('entryPrice', order.entryPrice)
 
   await obj.save()
   return toGridOrder(obj)

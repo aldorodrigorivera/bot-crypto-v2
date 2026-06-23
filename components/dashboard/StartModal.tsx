@@ -7,8 +7,29 @@ import {
 } from '@/components/ui/dialog'
 import { Slider } from '@/components/ui/slider'
 import { Badge } from '@/components/ui/badge'
-import { Loader2, Play, Brain, TriangleAlert, TrendingUp, TrendingDown, Minus, Activity, BarChart2, DollarSign } from 'lucide-react'
+import { Loader2, Play, Brain, TriangleAlert, TrendingUp, TrendingDown, Minus, Activity, BarChart2, DollarSign, LayoutGrid, Wallet } from 'lucide-react'
 import type { MarketAnalysis, Layer3AgentResponse } from '@/lib/types'
+import { plannedRegimeMode } from '@/lib/analysis/regime'
+import { REGIME_ADAPTIVE_ENABLED, REGIME_BLOCK_STRENGTH } from '@/bot.config'
+
+// v7: qué hará el bot según el régimen detectado (coincide con el motor)
+const MODE_INFO = {
+  grid: {
+    label: 'GRID', icon: LayoutGrid, cls: 'text-blue-400 border-blue-500/40', bg: 'border-blue-500/30 bg-blue-500/5',
+    title: 'Mercado lateral → operará el GRID',
+    desc: 'Coloca órdenes escalonadas de compra/venta para ganar con la oscilación del precio.',
+  },
+  long: {
+    label: 'LARGO', icon: TrendingUp, cls: 'text-green-500 border-green-500/40', bg: 'border-green-500/30 bg-green-500/5',
+    title: 'Mercado alcista → modo LARGO',
+    desc: 'Convierte tu USDT activo a XRP y lo mantiene para capturar la subida. La reserva no se toca y el grid no se usa.',
+  },
+  cash: {
+    label: 'CASH', icon: Wallet, cls: 'text-yellow-500 border-yellow-500/40', bg: 'border-yellow-500/30 bg-yellow-500/5',
+    title: 'Mercado bajista → modo CASH',
+    desc: 'Convierte tu XRP activo a USDT para preservar capital mientras cae. La reserva no se toca y el grid no se usa.',
+  },
+} as const
 
 interface StartModalProps {
   open: boolean
@@ -85,6 +106,13 @@ export function StartModal({
   const levelsModified = claudeLevels !== null && gridLevels !== claudeLevels
   const rangeModified = claudeRange !== null && gridRange !== claudeRange
 
+  // v7: modo que el bot usará al arrancar según el régimen actual
+  const plannedMode = analysis && REGIME_ADAPTIVE_ENABLED
+    ? plannedRegimeMode(analysis, REGIME_BLOCK_STRENGTH)
+    : 'grid'
+  const mode = MODE_INFO[plannedMode]
+  const ModeIcon = mode.icon
+
   return (
     <Dialog open={open} onOpenChange={onClose}>
       <DialogContent className="max-w-lg max-h-[90vh] overflow-y-auto">
@@ -94,7 +122,7 @@ export function StartModal({
             Iniciar Bot de Trading
           </DialogTitle>
           <DialogDescription>
-            Ajusta el grid antes de iniciar. Los valores de los sliders están pre-cargados con la recomendación de Claude AI.
+            El bot adapta su estrategia al régimen: grid en lateral, largo en alcista, cash en bajista. Abajo verás qué hará ahora.
           </DialogDescription>
         </DialogHeader>
 
@@ -212,7 +240,7 @@ export function StartModal({
                       MA20: {analysis.priceVsMA20 >= 0 ? '+' : ''}{analysis.priceVsMA20.toFixed(2)}% · MA50: {analysis.priceVsMA50 >= 0 ? '+' : ''}{analysis.priceVsMA50.toFixed(2)}%.{' '}
                       {Math.abs(analysis.priceVsMA20) < 1 && Math.abs(analysis.priceVsMA50) < 1
                         ? 'Precio cerca de sus medias — zona neutral, grid funciona bien en ambas direcciones.'
-                        : analysis.priceVsMA20 < -2
+                        : analysis.priceVsMA20 < 0
                         ? 'Precio bajo sus medias móviles — presión bajista. El bot comprará más barato si el precio cae.'
                         : 'Precio sobre sus medias móviles — momentum positivo. Sells del grid se ejecutarán con más frecuencia.'}
                     </p>
@@ -242,6 +270,23 @@ export function StartModal({
               </div>
             </div>
 
+            {/* v7: Modo que usará el bot según el régimen */}
+            <div className={`rounded-lg border p-3 ${mode.bg}`}>
+              <div className="flex items-center gap-2">
+                <ModeIcon className={`h-4 w-4 ${mode.cls.split(' ')[0]}`} />
+                <p className="text-sm font-medium">{mode.title}</p>
+                <Badge variant="outline" className={`ml-auto ${mode.cls}`}>Modo {mode.label}</Badge>
+              </div>
+              <p className="text-xs text-muted-foreground mt-1">{mode.desc}</p>
+            </div>
+
+            {/* Sliders del grid: solo relevantes en modo GRID (lateral) */}
+            {plannedMode !== 'grid' ? (
+              <p className="text-xs text-muted-foreground rounded-md border border-border/40 bg-muted/20 px-3 py-2">
+                Los niveles y el rango del grid no aplican en modo <span className="font-medium">{mode.label}</span>: el bot operará la posición directamente. Se usarán automáticamente cuando el mercado vuelva a lateral.
+              </p>
+            ) : (
+            <>
             {/* Slider: Niveles del Grid */}
             <div className="space-y-2">
               <div className="flex justify-between items-center text-sm">
@@ -315,6 +360,8 @@ export function StartModal({
                 <span>20%</span>
               </div>
             </div>
+            </>
+            )}
 
           </div>
         ) : (
@@ -352,7 +399,7 @@ export function StartModal({
           )}
           <Button onClick={() => handleConfirm(false)} disabled={starting || loadingForce} className="gap-2">
             {(starting || loadingForce) ? <Loader2 className="h-4 w-4 animate-spin" /> : <Play className="h-4 w-4" />}
-            {starting ? 'Iniciando...' : 'Iniciar Bot'}
+            {starting ? 'Iniciando...' : `Iniciar — modo ${mode.label}`}
           </Button>
         </DialogFooter>
       </DialogContent>

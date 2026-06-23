@@ -157,6 +157,50 @@ export async function placeLimitOrder(
   })
 }
 
+// ─── Colocar orden de mercado (conversión inmediata) ──────────────────────
+// Para BUY se pasa quoteAmount (USDT a gastar); para SELL se pasa baseAmount (base a vender).
+export async function placeMarketOrder(
+  pair: string,
+  side: OrderSide,
+  opts: { baseAmount?: number; quoteAmount?: number }
+): Promise<ExchangeOrder> {
+  if (isMock()) {
+    mockCounter++
+    const amount = opts.baseAmount ?? 0
+    return {
+      id: `MOCKMKT-${Date.now()}-${mockCounter}`,
+      side, price: 0, amount,
+      filled: amount, remaining: 0,
+      status: 'closed', timestamp: Date.now(), symbol: pair,
+    }
+  }
+
+  return withRateLimit(async () => {
+    const exchange = getExchange()
+    let order: any
+    if (side === 'buy') {
+      // Comprar gastando un monto en USDT (quoteOrderQty es específico de Binance)
+      if (!opts.quoteAmount || opts.quoteAmount <= 0) throw new Error('placeMarketOrder buy requiere quoteAmount > 0')
+      order = await exchange.createOrder(pair, 'market', 'buy', 0, undefined, { quoteOrderQty: opts.quoteAmount })
+    } else {
+      if (!opts.baseAmount || opts.baseAmount <= 0) throw new Error('placeMarketOrder sell requiere baseAmount > 0')
+      order = await exchange.createMarketSellOrder(pair, opts.baseAmount)
+    }
+    logger.info(`Orden de MERCADO ${side} ejecutada`, { orderId: order.id, quote: opts.quoteAmount, base: opts.baseAmount })
+    return {
+      id: order.id,
+      side: order.side as OrderSide,
+      price: order.price ?? order.average ?? 0,
+      amount: order.amount ?? order.filled ?? 0,
+      filled: order.filled ?? 0,
+      remaining: order.remaining ?? 0,
+      status: (order.status as ExchangeOrder['status']) ?? 'closed',
+      timestamp: order.timestamp ?? Date.now(),
+      symbol: order.symbol ?? pair,
+    }
+  })
+}
+
 // ─── Cancelar orden ───────────────────────────────────────────────────────
 export async function cancelOrder(orderId: string, pair: string): Promise<void> {
   if (isMock()) return

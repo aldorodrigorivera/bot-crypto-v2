@@ -6,12 +6,19 @@ import type { TradingSession } from '../types'
 import * as botConfig from '../../bot.config'
 import { runtime as botRuntime } from '../runtime'
 
+const REGIME_MODE_ES: Record<string, string> = {
+  grid: 'GRID (mercado lateral — opera comprando/vendiendo en la oscilación)',
+  long: 'LARGO (mercado alcista — mantiene posición en base para capturar la subida)',
+  cash: 'CASH (mercado bajista — preserva capital en USDT, no opera el grid)',
+}
+
 const STOP_REASON_ES: Record<string, string> = {
   manual: 'Parada manual por el operador',
   stop_loss_range: 'Stop-loss activado — precio salió del rango del grid',
   stop_loss_global: 'Stop-loss global — caída ≥ límite desde precio inicial',
   daily_limit: 'Límite diario de trades alcanzado',
   error: 'Error inesperado del sistema',
+  regime_filter: 'Filtro de régimen — el mercado entró en tendencia (el grid solo opera en lateral)',
 }
 
 /**
@@ -42,6 +49,36 @@ export async function generateSessionReport(session: TradingSession): Promise<vo
     ? (session.totalProfitUSDC / session.totalTrades).toFixed(6)
     : '0.000000'
 
+  const regimeLabel = session.regimeMode ? REGIME_MODE_ES[session.regimeMode] : null
+  const regimePromptBlock = regimeLabel ? `
+
+## Modo de régimen de la sesión: ${session.regimeMode!.toUpperCase()}
+${regimeLabel}
+IMPORTANTE: si el modo es CASH o LARGO, el bot NO opera el grid a propósito (preserva en bajista
+o mantiene en alcista). En ese caso, **0 trades es el comportamiento CORRECTO, no un fallo** — no lo
+evalúes como una sesión improductiva; evalúalo como gestión de riesgo adecuada al régimen.` : ''
+
+  // PnL real (equity): solo si se pudo calcular (modo real con baseline)
+  const hasEquity = session.equityPnlUSDC !== undefined
+  const sign = (n: number) => (n >= 0 ? '+' : '')
+  const base = session.pair.split('/')[0]
+  const equityRows = hasEquity ? `| Ganancia realizada (ciclos) | ${sign(session.realizedPnlUSDC!)}${session.realizedPnlUSDC!.toFixed(4)} USDC |
+| PnL no realizado (inventario a mercado) | ${sign(session.unrealizedPnlUSDC!)}${session.unrealizedPnlUSDC!.toFixed(4)} USDC |
+| **PnL TOTAL real (equity)** | **${sign(session.equityPnlUSDC!)}${session.equityPnlUSDC!.toFixed(4)} USDC** |
+| Inventario neto acumulado | ${sign(session.baseInventoryDelta!)}${session.baseInventoryDelta!.toFixed(4)} ${base} |` : ''
+  const equityPromptBlock = hasEquity ? `
+
+## PnL REAL (equity marcado a mercado) — USA ESTOS NÚMEROS COMO VERDAD
+- **Ganancia realizada (ciclos cerrados)**: ${sign(session.realizedPnlUSDC!)}${session.realizedPnlUSDC!.toFixed(4)} USDC
+- **PnL NO realizado (inventario abierto a precio actual)**: ${sign(session.unrealizedPnlUSDC!)}${session.unrealizedPnlUSDC!.toFixed(4)} USDC
+- **PnL TOTAL real (equity)**: ${sign(session.equityPnlUSDC!)}${session.equityPnlUSDC!.toFixed(4)} USDC
+- **Inventario neto acumulado**: ${sign(session.baseInventoryDelta!)}${session.baseInventoryDelta!.toFixed(4)} ${base}
+
+CRÍTICO: La "ganancia realizada" puede ser positiva mientras el PnL total real es negativo
+(el bot acumuló inventario que vale menos a precio actual). Evalúa la sesión por el PnL TOTAL
+real (equity), NO por la ganancia realizada. Si el equity es negativo, la sesión PERDIÓ dinero
+aunque haya ciclos ganadores.` : ''
+
   const systemPrompt = `Eres un analista experto en trading de criptomonedas con grid-trading en Binance Spot.
 Tu tarea es analizar sesiones de trading y proporcionar recomendaciones accionables para mejorar el rendimiento.
 Responde siempre en español. Sé concreto, usa datos numéricos y evita frases genéricas.`
@@ -54,7 +91,7 @@ Responde siempre en español. Sé concreto, usa datos numéricos y evita frases 
 - **Fin**: ${stoppedAt.toLocaleString('es-MX')}
 - **Duración**: ${session.durationMinutes} minutos (${(session.durationMinutes / 60).toFixed(1)}h)
 - **Configuración del grid**: ${session.configName}
-- **Motivo de parada**: ${STOP_REASON_ES[session.stopReason] ?? session.stopReason}
+- **Motivo de parada**: ${STOP_REASON_ES[session.stopReason] ?? session.stopReason}${regimePromptBlock}
 
 ## Métricas de rendimiento
 - **Total de trades ejecutados**: ${session.totalTrades}
@@ -63,7 +100,7 @@ Responde siempre en español. Sé concreto, usa datos numéricos y evita frases 
 - **Win rate**: ${winRate}%
 - **Ganancia neta USDC**: ${session.totalProfitUSDC >= 0 ? '+' : ''}${session.totalProfitUSDC.toFixed(6)} USDC
 - **Ganancia neta base (${session.pair.split('/')[0]})**: ${session.totalProfitBase >= 0 ? '+' : ''}${session.totalProfitBase.toFixed(8)}
-- **Promedio de ganancia por trade**: ${avgProfitPerTrade} USDC
+- **Promedio de ganancia por trade**: ${avgProfitPerTrade} USDC${equityPromptBlock}
 
 Genera un reporte Markdown con estas secciones:
 
@@ -133,8 +170,8 @@ ${snap.claudeRecommendation.risk_flags.length > 0 ? `- **Alertas**: ${snap.claud
 | Con ganancia ✅ | ${session.profitTrades} |
 | Con pérdida ❌ | ${session.lossTrades} |
 | Win rate | ${winRate}% |
-| Ganancia neta | ${session.totalProfitUSDC >= 0 ? '+' : ''}${session.totalProfitUSDC.toFixed(6)} USDC |
-| Grid config | ${session.configName} |
+| Ganancia neta (realizada) | ${session.totalProfitUSDC >= 0 ? '+' : ''}${session.totalProfitUSDC.toFixed(6)} USDC |
+${equityRows}${equityRows ? '\n' : ''}${session.regimeMode ? `| Modo de régimen | ${session.regimeMode.toUpperCase()} |\n` : ''}| Grid config | ${session.configName} |
 
 ---
 

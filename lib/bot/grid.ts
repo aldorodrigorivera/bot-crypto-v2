@@ -1,5 +1,5 @@
 import { MIN_LEVEL_SEPARATION, BINANCE_FEE_PERCENT, BINANCE_MIN_NOTIONAL_USDT } from '../config'
-import { SIZING_BASE_AMOUNT } from '../../bot.config'
+import { SIZING_BASE_AMOUNT, SIZING_TARGET_ORDER_USDC } from '../../bot.config'
 import type { GridLevel, GridConfig, GridBias, OrderSide } from '../types'
 
 export function buildGridLevels(
@@ -37,6 +37,11 @@ export function buildGridLevels(
   const levels: GridLevel[] = []
   let levelIndex = 0
 
+  // Fix: piso por notional mínimo de Binance ($5.5). Sin esto, al multiplicar
+  // amountPerLevel × sizeMultiplier (p.ej. ×0.9) la orden podía caer bajo el
+  // mínimo y ser rechazada por Binance.
+  const minNotionalAmount = BINANCE_MIN_NOTIONAL_USDT / currentPrice
+
   // Cap niveles al máximo que cabe respetando la separación mínima
   const minStep = (MIN_LEVEL_SEPARATION / 100) * currentPrice
   const maxLevelsBelow = Math.max(1, Math.floor((currentPrice - gridMin) / minStep))
@@ -47,7 +52,7 @@ export function buildGridLevels(
   // Niveles de compra (abajo del precio)
   if (levelsBelow > 0) {
     const buyStep = (currentPrice - gridMin) / levelsBelow
-    const buyAmount = Math.max(amountPerLevel * sizeMultiplierBelow, SIZING_BASE_AMOUNT)
+    const buyAmount = Math.max(amountPerLevel * sizeMultiplierBelow, SIZING_BASE_AMOUNT, minNotionalAmount)
     for (let i = levelsBelow; i >= 1; i--) {
       const price = currentPrice - i * buyStep
       levels.push({ level: levelIndex++, price, side: 'buy', amount: buyAmount })
@@ -57,7 +62,7 @@ export function buildGridLevels(
   // Niveles de venta (arriba del precio)
   if (levelsAbove > 0) {
     const sellStep = (gridMax - currentPrice) / levelsAbove
-    const sellAmount = Math.max(amountPerLevel * sizeMultiplierAbove, SIZING_BASE_AMOUNT)
+    const sellAmount = Math.max(amountPerLevel * sizeMultiplierAbove, SIZING_BASE_AMOUNT, minNotionalAmount)
     for (let i = 1; i <= levelsAbove; i++) {
       const price = currentPrice + i * sellStep
       levels.push({ level: levelIndex++, price, side: 'sell', amount: sellAmount })
@@ -72,11 +77,15 @@ export function calculateAmountPerLevel(
   config: GridConfig,
   currentPrice: number
 ): number {
-  const estimatedBuyLevels = config.gridLevels / 2
-  const calculated = (activeUSDC / currentPrice) / estimatedBuyLevels
   // Piso 1: mínimo configurado en bot.config
   // Piso 2: mínimo notional de Binance (5 USDT) convertido a base currency
   const minFromNotional = BINANCE_MIN_NOTIONAL_USDT / currentPrice
+  // v7: si hay tamaño objetivo por orden, usarlo (lever de rentabilidad)
+  if (SIZING_TARGET_ORDER_USDC > 0) {
+    return Math.max(SIZING_TARGET_ORDER_USDC / currentPrice, SIZING_BASE_AMOUNT, minFromNotional)
+  }
+  const estimatedBuyLevels = config.gridLevels / 2
+  const calculated = (activeUSDC / currentPrice) / estimatedBuyLevels
   return Math.max(calculated, SIZING_BASE_AMOUNT, minFromNotional)
 }
 

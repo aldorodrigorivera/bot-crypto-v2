@@ -2,25 +2,30 @@ import { runBotCycle } from './engine'
 import { runLayer3Agent } from '../analysis/layer3-agent'
 import { runMarketAnalysis } from '../analysis/market'
 import { buildGridLevels, calculateAmountPerLevel, getGridMinMax } from './grid'
-import { readAccountBalance, fetchCurrentPrice, cancelAllOrders, placeLimitOrder } from '../exchange/orders'
+import { readAccountBalance, fetchCurrentPrice, cancelAllOrders, placeLimitOrder, placeMarketOrder } from '../exchange/orders'
 import { saveBotState, getBotState, markBotAsStopped } from '../database/botState'
 import { getActiveGridOrders, saveGridOrder, updateGridOrderStatus } from '../database/gridOrders'
 import { broadcastSSE } from '../sse'
 import { logger } from '../logger'
-import { getAppConfig, MAIN_LOOP_INTERVAL_MS, LAYER3_MIN_INTERVAL_MS, PRICE_BROADCAST_INTERVAL_MS } from '../config'
-import { LAYER3_MAX_CONSECUTIVE_REBUILDS } from '../../bot.config'
+import { getAppConfig, MAIN_LOOP_INTERVAL_MS, LAYER3_MIN_INTERVAL_MS, PRICE_BROADCAST_INTERVAL_MS, BINANCE_MIN_NOTIONAL_USDT } from '../config'
+import {
+  LAYER3_MAX_CONSECUTIVE_REBUILDS, REGIME_FILTER_ENABLED, REGIME_BLOCK_STRENGTH,
+  REGIME_RECHECK_MINUTES, REGIME_ADAPTIVE_ENABLED, REGIME_CONFIRM_CHECKS, REGIME_FORCE_MODE,
+} from '../../bot.config'
 import { runtime } from '../runtime'
 import { buildAndSaveSession } from './session'
 import { runBacktest } from '../backtesting/engine'
 import { loadIncubationState } from '../incubation/manager'
 import { runLiquidityAnalysis } from '../analysis/liquidityAnalyzer'
-import type { GridLevel, GridOrder, GridBias } from '../types'
+import { checkGridRegime, plannedRegimeMode } from '../analysis/regime'
+import type { GridLevel, GridOrder, GridBias, BotStopReason, MarketAnalysis } from '../types'
 
 const LIQUIDITY_REANALYSIS_INTERVAL_MS = 2 * 60 * 60 * 1000  // 2 horas
 
 let gridLevels: GridLevel[] = []
 let currentBias: GridBias | undefined
 let priceBroadcastInterval: ReturnType<typeof setInterval> | null = null
+let lastRegimeCheckAt = 0
 
 export async function startBot(options: {
   resume?: boolean
@@ -153,7 +158,11 @@ export async function startBot(options: {
     const xrpForSells = balance.freeBase * activePercent
     const maxSellAmountPerLevel = xrpForSells / sellLevelsInGrid.length
     if (maxSellAmountPerLevel < amountPerLevel) {
-      const adjustedSellAmount = Math.max(maxSellAmountPerLevel, config.bot.sizingBaseAmount)
+      // Fix: el piso debe ser el mínimo NOTIONAL de Binance, no SIZING_BASE_AMOUNT.
+      // 1 XRP ≈ $1.31 < $5 → la orden se colocaba pero Binance la rechazaba.
+      // Las que no alcancen el notional se filtran/saltan en la colocación.
+      const minNotionalAmount = BINANCE_MIN_NOTIONAL_USDT / currentPrice
+      const adjustedSellAmount = Math.max(maxSellAmountPerLevel, minNotionalAmount)
       gridLevels = gridLevels.map(l =>
         l.side === 'sell' ? { ...l, amount: adjustedSellAmount } : l
       )
@@ -188,6 +197,13 @@ export async function startBot(options: {
     lastActiveAt: new Date(),
     pair,
     initialPrice: currentPrice,
+    // Baseline para el PnL real (equity). En resume se conserva el del inicio original.
+    initialBase: options.resume && existingState?.initialBase !== undefined
+      ? existingState.initialBase
+      : balance.totalBase,
+    initialUSDC: options.resume && existingState?.initialUSDC !== undefined
+      ? existingState.initialUSDC
+      : balance.totalUSDC,
   })
 
   runtime.botState = botState
@@ -198,17 +214,38 @@ export async function startBot(options: {
     runtime.peakProfitUSDC = 0
     runtime.consecutiveLosses = 0
     runtime.pauseUntil = null
+    runtime.sessionInventoryBase = 0
+    runtime.inventoryLimitReached = false
   }
 
-  // Cargar órdenes activas de DB si es resume; si no, colocar órdenes iniciales del grid
+  // v7: decidir el modo inicial según el régimen (solo fresh start con adaptativo)
+  if (!options.resume) {
+    const a = runtime.lastAnalysis
+    runtime.regimeMode = REGIME_FORCE_MODE
+      ?? ((!REGIME_ADAPTIVE_ENABLED || !a) ? 'grid' : plannedRegimeMode(a, REGIME_BLOCK_STRENGTH))
+    runtime.pendingRegimeMode = null
+    runtime.pendingRegimeCount = 0
+  }
+
+  // Cargar órdenes activas de DB si es resume; si no, entrar al modo inicial
   if (options.resume) {
+    runtime.regimeMode = 'grid'
     const activeOrders = await getActiveGridOrders()
     for (const order of activeOrders) {
       runtime.activeOrders.set(order.orderId, order)
     }
     logger.info(`Resume: ${activeOrders.length} órdenes cargadas de DB`)
+  } else if (runtime.regimeMode === 'long') {
+    logger.info(`[regime] Arranque en modo LARGO (régimen ${runtime.lastAnalysis?.trend}/${runtime.lastAnalysis?.trendStrength})`)
+    await enterLongMode()
+  } else if (runtime.regimeMode === 'cash') {
+    logger.info(`[regime] Arranque en modo CASH (régimen ${runtime.lastAnalysis?.trend}/${runtime.lastAnalysis?.trendStrength})`)
+    await enterCashMode()
   } else {
-    const BINANCE_MIN_NOTIONAL = 1.0
+    // Fix: usar el mínimo NOTIONAL real de Binance (5.5 USDT con buffer), no 1.0.
+    // Antes, órdenes de $1–$5 pasaban este filtro local pero Binance las rechazaba
+    // con el filtro NOTIONAL → "0 órdenes aceptadas" y el bot quedaba inerte.
+    const BINANCE_MIN_NOTIONAL = BINANCE_MIN_NOTIONAL_USDT
     const [baseCurrency] = pair.split('/')
     const hasSellCapacity = balance.freeBase >= config.bot.sizingBaseAmount
     logger.info(
@@ -270,11 +307,16 @@ export async function startBot(options: {
   runtime.mainLoopInterval = setInterval(async () => {
     if (!runtime.isRunning) return
     try {
-      const cycleResult = await runBotCycle(runtime, gridLevels)
-      if (cycleResult.currentPrice > 0) runtime.lastPrice = cycleResult.currentPrice
-      await checkRebuildThreshold()
-      await checkLayer3Triggers()
-      await checkLiquidityReanalysis()
+      // El grid solo opera en modo 'grid' (lateral). En 'long'/'cash' el bot
+      // mantiene la posición y solo re-evalúa el régimen para volver a cambiar.
+      if (runtime.regimeMode === 'grid') {
+        const cycleResult = await runBotCycle(runtime, gridLevels)
+        if (cycleResult.currentPrice > 0) runtime.lastPrice = cycleResult.currentPrice
+        await checkRebuildThreshold()
+        await checkLayer3Triggers()
+        await checkLiquidityReanalysis()
+      }
+      await checkRegime()
     } catch (err) {
       logger.error('Error en ciclo del bot:', err)
     }
@@ -293,11 +335,11 @@ export async function startBot(options: {
   logger.info('Bot iniciado correctamente', { gridLevels: gridConfig.gridLevels, gridMin, gridMax })
 }
 
-export async function stopBot(): Promise<void> {
+export async function stopBot(reason: BotStopReason = 'manual'): Promise<void> {
   if (!runtime.isRunning) return
 
   const config = getAppConfig()
-  logger.info('Deteniendo bot...')
+  logger.info(`Deteniendo bot... (motivo: ${reason})`)
 
   // Parar loops primero para que no abran nuevas órdenes
   if (runtime.mainLoopInterval) {
@@ -325,13 +367,13 @@ export async function stopBot(): Promise<void> {
   runtime.activeOrders.clear()
   logger.info(`Órdenes canceladas (${openOrders.length} en memoria + todas las de Binance)`)
 
-  await markBotAsStopped('manual', config.bot.pair)
+  await markBotAsStopped(reason, config.bot.pair)
 
-  const session = await buildAndSaveSession(runtime, config.bot.pair, 'manual').catch(() => null)
+  const session = await buildAndSaveSession(runtime, config.bot.pair, reason).catch(() => null)
 
   broadcastSSE('bot_status_change', {
     status: 'stopped',
-    reason: 'manual',
+    reason,
     totalProfitUSDC: runtime.botState?.totalProfitUSDC ?? 0,
     totalTrades: runtime.botState?.totalTrades ?? 0,
     session,
@@ -512,6 +554,204 @@ async function checkRebuildThreshold(): Promise<void> {
     await stopBot()
     await startBot({ gridLevels: runtime.currentConfig.gridLevels })
   }
+}
+
+/**
+ * v7: Gestor de régimen en caliente (cada REGIME_RECHECK_MINUTES).
+ * - Adaptativo (REGIME_ADAPTIVE_ENABLED): cambia el modo del capital activo
+ *   lateral→grid · alcista→LARGO (USDT→base) · bajista→CASH (base→USDT).
+ * - No adaptativo (solo REGIME_FILTER_ENABLED): detiene el bot en tendencia.
+ */
+async function checkRegime(): Promise<void> {
+  if (!runtime.isRunning) return
+  if (!REGIME_FILTER_ENABLED && !REGIME_ADAPTIVE_ENABLED) return
+
+  const now = Date.now()
+  if (now - lastRegimeCheckAt < REGIME_RECHECK_MINUTES * 60_000) return
+  lastRegimeCheckAt = now
+
+  const config = getAppConfig()
+  try {
+    const analysis = await runMarketAnalysis(config.bot.pair)
+
+    if (!REGIME_ADAPTIVE_ENABLED) {
+      // Modo legacy: solo detener en tendencia
+      const regime = checkGridRegime(analysis, REGIME_BLOCK_STRENGTH)
+      if (!regime.suitable) {
+        logger.warn(`[regime] Régimen adverso — deteniendo bot: ${regime.reason}`)
+        broadcastSSE('risk_alert', { message: `Grid detenido: ${regime.reason}`, kind: 'regime' })
+        await stopBot('regime_filter')
+      }
+      return
+    }
+
+    // Modo adaptativo
+    const target = decideTargetMode(analysis)
+    if (target === runtime.regimeMode) return
+
+    logger.info(`[regime] Cambio de modo ${runtime.regimeMode} → ${target} (${analysis.trend}/${analysis.trendStrength})`)
+    broadcastSSE('risk_alert', {
+      message: `Régimen ${analysis.trend} → modo ${target.toUpperCase()}`,
+      kind: 'regime',
+    })
+    if (target === 'long') await enterLongMode()
+    else if (target === 'cash') await enterCashMode()
+    else await enterGridMode()
+  } catch (err) {
+    logger.warn('[regime] Error evaluando régimen — se mantiene el modo actual:', err)
+  }
+}
+
+/**
+ * Decide el modo objetivo desde el análisis, con confirmación anti-whipsaw:
+ * volver a 'grid' (lateral) es inmediato; entrar a 'long'/'cash' exige
+ * REGIME_CONFIRM_CHECKS chequeos consecutivos con la misma señal.
+ */
+export function decideTargetMode(analysis: MarketAnalysis): 'grid' | 'long' | 'cash' {
+  if (REGIME_FORCE_MODE) return REGIME_FORCE_MODE  // override de validación/debug
+  const raw = plannedRegimeMode(analysis, REGIME_BLOCK_STRENGTH)
+
+  if (raw === runtime.regimeMode || raw === 'grid') {
+    runtime.pendingRegimeMode = null
+    runtime.pendingRegimeCount = 0
+    return raw
+  }
+  // raw es 'long'/'cash' y difiere del modo actual → requiere confirmación
+  if (runtime.pendingRegimeMode === raw) runtime.pendingRegimeCount++
+  else { runtime.pendingRegimeMode = raw; runtime.pendingRegimeCount = 1 }
+
+  if (runtime.pendingRegimeCount >= REGIME_CONFIRM_CHECKS) {
+    runtime.pendingRegimeMode = null
+    runtime.pendingRegimeCount = 0
+    return raw
+  }
+  return runtime.regimeMode  // aún sin confirmar → mantener
+}
+
+/** Cancela todas las órdenes vivas (Binance + memoria + DB) sin detener el loop. */
+async function cancelGridLight(): Promise<void> {
+  const pair = getAppConfig().bot.pair
+  await cancelAllOrders(pair).catch(err => logger.warn('Error cancelando órdenes en transición:', err))
+  for (const o of runtime.activeOrders.values()) {
+    if (o.status === 'open') await updateGridOrderStatus(o.orderId, 'cancelled').catch(() => {})
+  }
+  runtime.activeOrders.clear()
+}
+
+/** Modo LARGO: convierte el USDT ACTIVO a base (market buy) para capturar el alcista. */
+async function enterLongMode(): Promise<void> {
+  const config = getAppConfig()
+  const pair = config.bot.pair
+  const activePercent = config.bot.activePercent / 100
+  await cancelGridLight()
+  try {
+    const balance = await readAccountBalance(pair)
+    const quote = balance.freeUSDC * activePercent  // solo el % activo; la reserva no se toca
+    if (quote >= BINANCE_MIN_NOTIONAL_USDT) {
+      await placeMarketOrder(pair, 'buy', { quoteAmount: quote })
+      logger.info(`[regime] LARGO: comprado ~$${quote.toFixed(2)} de ${pair.split('/')[0]} (capital activo)`)
+      broadcastSSE('risk_alert', { message: `Modo LARGO: convertido ~$${quote.toFixed(2)} USDT a ${pair.split('/')[0]}`, kind: 'regime' })
+    } else {
+      logger.info(`[regime] LARGO: USDT activo ($${quote.toFixed(2)}) < mínimo — se mantiene la posición actual`)
+    }
+  } catch (err) {
+    logger.error('[regime] Error entrando a modo LARGO:', err)
+  }
+  runtime.regimeMode = 'long'
+}
+
+/** Modo CASH: convierte la base ACTIVA a USDT (market sell) para preservar en bajista. */
+async function enterCashMode(): Promise<void> {
+  const config = getAppConfig()
+  const pair = config.bot.pair
+  const activePercent = config.bot.activePercent / 100
+  await cancelGridLight()
+  try {
+    const [balance, price] = await Promise.all([readAccountBalance(pair), fetchCurrentPrice(pair)])
+    const baseAmount = balance.freeBase * activePercent  // solo el % activo; la reserva no se toca
+    if (baseAmount * price >= BINANCE_MIN_NOTIONAL_USDT) {
+      await placeMarketOrder(pair, 'sell', { baseAmount })
+      logger.info(`[regime] CASH: vendido ${baseAmount.toFixed(2)} ${pair.split('/')[0]} a USDT (capital activo)`)
+      broadcastSSE('risk_alert', { message: `Modo CASH: convertido ${baseAmount.toFixed(2)} ${pair.split('/')[0]} a USDT`, kind: 'regime' })
+    } else {
+      logger.info(`[regime] CASH: base activa < mínimo — se mantiene la posición actual`)
+    }
+  } catch (err) {
+    logger.error('[regime] Error entrando a modo CASH:', err)
+  }
+  runtime.regimeMode = 'cash'
+}
+
+/** Modo GRID: re-siembra el grid (lateral). */
+async function enterGridMode(): Promise<void> {
+  await cancelGridLight()
+  runtime.regimeMode = 'grid'
+  try {
+    await seedGridOrders()
+    broadcastSSE('risk_alert', { message: 'Mercado lateral — grid reactivado', kind: 'regime' })
+  } catch (err) {
+    logger.error('[regime] Error re-sembrando grid:', err)
+  }
+}
+
+/**
+ * (Re)construye los niveles del grid y coloca las órdenes iniciales con el estado
+ * actual (precio/balance/config). Reutilizable al volver a modo grid desde long/cash.
+ */
+async function seedGridOrders(): Promise<void> {
+  const config = getAppConfig()
+  const pair = config.bot.pair
+  const gridConfig = runtime.currentConfig
+  if (!gridConfig) return
+
+  const currentPrice = await fetchCurrentPrice(pair)
+  const balance = await readAccountBalance(pair)
+  const activePercent = config.bot.activePercent / 100
+  const activeUSDC = balance.freeUSDC * 0.5
+
+  currentBias = undefined
+  try {
+    currentBias = await runLiquidityAnalysis(pair, currentPrice, gridConfig.gridLevels)
+    runtime.lastGridBias = currentBias
+    runtime.lastLiquidityAt = new Date()
+  } catch { /* grid simétrico si falla */ }
+
+  const amountPerLevel = calculateAmountPerLevel(activeUSDC, gridConfig, currentPrice)
+  gridLevels = buildGridLevels(currentPrice, gridConfig, amountPerLevel, currentBias)
+
+  const sellLevels = gridLevels.filter(l => l.side === 'sell')
+  if (sellLevels.length > 0 && balance.freeBase > 0) {
+    const maxSell = (balance.freeBase * activePercent) / sellLevels.length
+    if (maxSell < amountPerLevel) {
+      const adjusted = Math.max(maxSell, BINANCE_MIN_NOTIONAL_USDT / currentPrice)
+      gridLevels = gridLevels.map(l => l.side === 'sell' ? { ...l, amount: adjusted } : l)
+    }
+  }
+
+  const { min, max } = getGridMinMax(currentPrice, gridConfig)
+  if (runtime.botState) {
+    runtime.botState.gridMin = min
+    runtime.botState.gridMax = max
+    await saveBotState(runtime.botState).catch(() => {})
+  }
+
+  const hasSellCapacity = balance.freeBase >= config.bot.sizingBaseAmount
+  let placed = 0
+  for (const level of gridLevels) {
+    if (level.side === 'sell' && !hasSellCapacity) continue
+    if (level.amount * level.price < BINANCE_MIN_NOTIONAL_USDT) continue
+    try {
+      const ex = await placeLimitOrder(pair, level.side, level.amount, level.price)
+      const gridOrder: GridOrder = { orderId: ex.id, level: level.level, side: level.side, price: level.price, amount: level.amount, status: 'open' }
+      runtime.activeOrders.set(ex.id, gridOrder)
+      await saveGridOrder(gridOrder).catch(() => {})
+      placed++
+    } catch (err) {
+      logger.warn(`[regime] Error colocando orden grid nivel ${level.level}:`, err instanceof Error ? err.message : err)
+    }
+  }
+  logger.info(`[regime] Grid re-sembrado: ${placed}/${gridLevels.length} órdenes`)
+  broadcastSSE('grid_rebuild', { pair, newConfig: gridConfig.name, ordersPlaced: placed })
 }
 
 async function checkLiquidityReanalysis(): Promise<void> {

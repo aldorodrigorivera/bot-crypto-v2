@@ -5,6 +5,7 @@ import { useStatus, useTradesSummary } from '@/hooks/useDashboard'
 import { useBotStore } from '@/store/bot'
 import { StatusCard } from '@/components/dashboard/StatusCard'
 import { CapitalCards } from '@/components/dashboard/CapitalCards'
+import { EquityPanel } from '@/components/dashboard/EquityPanel'
 import { GridPanel } from '@/components/dashboard/GridPanel'
 import { LayersPanel } from '@/components/dashboard/LayersPanel'
 import { ProfitChart } from '@/components/dashboard/ProfitChart'
@@ -37,6 +38,9 @@ export default function DashboardPage() {
 
       {/* Capital */}
       <CapitalCards />
+
+      {/* PnL real (equity mark-to-market) — el número honesto vs la ganancia realizada */}
+      <EquityPanel />
 
       {/* v3: Backtest + Incubación + Real vs Simulado — fila completa */}
       <div className="grid grid-cols-1 md:grid-cols-3 gap-4">

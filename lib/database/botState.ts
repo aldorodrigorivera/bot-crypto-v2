@@ -23,6 +23,8 @@ function toBotState(obj: Parse.Object): BotState {
     stopReason: obj.get('stopReason'),
     pair: obj.get('pair') ?? 'XRP/USDT',
     initialPrice: obj.get('initialPrice') ?? 0,
+    initialBase: obj.get('initialBase'),
+    initialUSDC: obj.get('initialUSDC'),
     capitalEfficiencyScore: obj.get('capitalEfficiencyScore'),
     agentBias: obj.get('agentBias'),
     lastAgentTrigger: obj.get('lastAgentTrigger'),
@@ -69,6 +71,8 @@ export async function saveBotState(state: BotState): Promise<BotState> {
   obj.set('pair', state.pair)
   obj.set('initialPrice', state.initialPrice)
 
+  if (state.initialBase !== undefined) obj.set('initialBase', state.initialBase)
+  if (state.initialUSDC !== undefined) obj.set('initialUSDC', state.initialUSDC)
   if (state.stopReason) obj.set('stopReason', state.stopReason)
   if (state.capitalEfficiencyScore !== undefined) obj.set('capitalEfficiencyScore', state.capitalEfficiencyScore)
   if (state.agentBias) obj.set('agentBias', state.agentBias)

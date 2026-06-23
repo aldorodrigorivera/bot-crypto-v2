@@ -1,5 +1,5 @@
 import { create } from 'zustand'
-import type { SSEEvent, AgentBias, StatusResponse, TradingSession, IncubationPhase } from '@/lib/types'
+import type { SSEEvent, AgentBias, StatusResponse, TradingSession, IncubationPhase, EquityPnl } from '@/lib/types'
 
 const TEN_MINUTES_MS = 10 * 60 * 1000
 const MAX_PROFIT_POINTS = 72 // 12 horas a intervalos de 10 min
@@ -30,6 +30,7 @@ interface BotStore {
   totalUSDC: number
   totalProfitUSDC: number
   totalProfitBase: number
+  equity: EquityPnl | null  // PnL real (equity mark-to-market); null en mock o sin baseline
   botUSDC: number | null  // null = no calculado aún; solo se actualiza con el botón
   todayProfitUSDC: number
   totalTrades: number
@@ -126,6 +127,7 @@ export const useBotStore = create<BotStore>((set, get) => ({
   totalUSDC: 0,
   totalProfitUSDC: 0,
   totalProfitBase: 0,
+  equity: null,
   botUSDC: null,
   todayProfitUSDC: 0,
   totalTrades: 0,
@@ -216,6 +218,7 @@ export const useBotStore = create<BotStore>((set, get) => ({
       totalUSDC: lb?.totalUSDC ?? 0,
       totalProfitUSDC: bs?.totalProfitUSDC ?? 0,
       totalProfitBase: bs?.totalProfitBase ?? 0,
+      equity: data.equity ?? null,
       totalTrades: bs?.totalTrades ?? 0,
       ordersSkippedToday: bs?.ordersSkippedToday ?? 0,
 

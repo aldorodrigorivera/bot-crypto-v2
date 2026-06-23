@@ -1,8 +1,10 @@
 import { getTradesSince } from '../database/trades'
 import { saveTradingSession } from '../database/tradingSessions'
 import { generateSessionReport } from './sessionReport'
+import { readAccountBalance, fetchCurrentPrice, isMockMode } from '../exchange/orders'
+import { computeEquityPnl } from './equity'
 import { logger } from '../logger'
-import type { BotRuntime, BotStopReason, TradingSession } from '../types'
+import type { BotRuntime, BotStopReason, EquityPnl, TradingSession } from '../types'
 
 /**
  * Calcula las métricas de la sesión desde startedAt, guarda en TradingSessions y retorna el objeto.
@@ -29,6 +31,30 @@ export async function buildAndSaveSession(
   const totalProfitUSDC = trades.reduce((acc, t) => acc + (t.profit ?? 0), 0)
   const totalProfitBase = trades.reduce((acc, t) => acc + (t.profitBase ?? 0), 0)
 
+  // PnL REAL (equity mark-to-market): marca el inventario abierto a precio actual.
+  // Revela las "bolsas" que la ganancia realizada de ciclos oculta.
+  // En mock el balance no se mueve, así que el equity no es significativo → se omite.
+  let equity: EquityPnl | undefined
+  if (!isMockMode() && botState.initialBase !== undefined && botState.initialUSDC !== undefined) {
+    try {
+      const [balance, currentPrice] = await Promise.all([
+        readAccountBalance(pair),
+        fetchCurrentPrice(pair),
+      ])
+      equity = computeEquityPnl({
+        initialBase: botState.initialBase,
+        initialUSDC: botState.initialUSDC,
+        initialPrice: botState.initialPrice,
+        currentBase: balance.totalBase,
+        currentUSDC: balance.totalUSDC,
+        currentPrice,
+        realizedUSDC: totalProfitUSDC,
+      })
+    } catch (err) {
+      logger.warn('No se pudo calcular el PnL de equity de la sesión:', err)
+    }
+  }
+
   const session: Omit<TradingSession, 'objectId'> = {
     pair,
     startedAt,
@@ -41,6 +67,11 @@ export async function buildAndSaveSession(
     totalProfitBase,
     stopReason,
     configName: botState.configName,
+    regimeMode: runtime.regimeMode,
+    realizedPnlUSDC: equity?.realizedUSDC,
+    unrealizedPnlUSDC: equity?.unrealizedUSDC,
+    equityPnlUSDC: equity?.equityUSDC,
+    baseInventoryDelta: equity?.baseInventoryDelta,
   }
 
   let saved: TradingSession

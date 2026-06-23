@@ -4,7 +4,7 @@ export type TrendDirection = 'bullish' | 'bearish' | 'sideways'
 export type TrendStrength = 'weak' | 'moderate' | 'strong'
 export type OrderSide = 'buy' | 'sell'
 export type OrderStatus = 'open' | 'filled' | 'cancelled'
-export type BotStopReason = 'manual' | 'stop_loss_range' | 'stop_loss_global' | 'daily_limit' | 'error' | 'profit_target_reached' | 'trailing_stop_profit' | 'incubation_loss_limit'
+export type BotStopReason = 'manual' | 'stop_loss_range' | 'stop_loss_global' | 'daily_limit' | 'error' | 'profit_target_reached' | 'trailing_stop_profit' | 'incubation_loss_limit' | 'regime_filter'
 export type AgentBias = 'bullish' | 'bearish' | 'neutral'
 export type OrderSizingBias = 'aggressive' | 'normal' | 'conservative'
 export type GridAction = 'keep' | 'shift_up' | 'shift_down' | 'widen' | 'narrow' | 'pause' | 'rebuild'
@@ -101,11 +101,27 @@ export interface BotState {
   stopReason?: BotStopReason
   pair: string
   initialPrice: number
+  /** Snapshot al inicio de sesión: base total y USDC total, para calcular el PnL real (equity). */
+  initialBase?: number
+  initialUSDC?: number
   capitalEfficiencyScore?: number
   agentBias?: AgentBias
   lastAgentTrigger?: string
   lastAgentAt?: Date
   ordersSkippedToday?: number
+}
+
+// ─── PnL real (equity marcado a mercado) ───────────────────────────────────
+// realizedUSDC   = ganancia de ciclos cerrados (lo que el bot reportaba históricamente)
+// unrealizedUSDC = PnL del inventario abierto a precio actual (las "bolsas")
+// equityUSDC     = realized + unrealized = efecto REAL del bot sobre el capital
+// holdDriftUSDC  = cuánto habría cambiado el capital solo por mantener (exposición de mercado)
+export interface EquityPnl {
+  realizedUSDC: number
+  unrealizedUSDC: number
+  equityUSDC: number
+  holdDriftUSDC: number
+  baseInventoryDelta: number
 }
 
 // ─── Orden del Grid ────────────────────────────────────────────────────────
@@ -119,6 +135,13 @@ export interface GridOrder {
   status: OrderStatus
   filledAt?: Date
   pairedOrderId?: string
+  /**
+   * Precio de entrada del ciclo: cuando esta orden es la pata de cierre (la venta
+   * colocada tras llenarse una compra), guarda el precio de esa compra. Permite
+   * calcular la ganancia del ciclo sin depender de que la orden emparejada siga
+   * en memoria (sobrevive reinicios y resume).
+   */
+  entryPrice?: number
 }
 
 // ─── Registro de Trade ─────────────────────────────────────────────────────
@@ -264,6 +287,13 @@ export interface TradingSession {
   totalProfitBase: number
   stopReason: BotStopReason
   configName: GridConfigName
+  /** PnL real de la sesión (equity mark-to-market). Undefined en mock o si no se pudo leer balance. */
+  realizedPnlUSDC?: number
+  unrealizedPnlUSDC?: number
+  equityPnlUSDC?: number
+  baseInventoryDelta?: number
+  /** Modo de régimen al cierre: grid (lateral) · long (alcista) · cash (bajista). */
+  regimeMode?: 'grid' | 'long' | 'cash'
 }
 
 // ─── Registros de Base de Datos ────────────────────────────────────────────
@@ -488,6 +518,13 @@ export interface BotRuntime {
   layer3Bias: AgentBias
   layer3Action: string
   orderLimitReached: boolean  // true cuando se alcanzaron 20 órdenes abiertas
+  // v7: anti-bolsa — base (XRP) acumulada neta en la sesión y flag de tope alcanzado
+  sessionInventoryBase: number
+  inventoryLimitReached: boolean
+  // v7: rebalanceo adaptativo por régimen
+  regimeMode: 'grid' | 'long' | 'cash'
+  pendingRegimeMode: 'grid' | 'long' | 'cash' | null
+  pendingRegimeCount: number
   consecutiveLosses: number
   consecutiveRebuilds: number
   peakProfitUSDC: number
@@ -553,6 +590,10 @@ export interface StatusResponse {
     activeUSDC: number
     totalUSDC: number
   } | null
+  /** PnL real del bot (equity mark-to-market). Null en mock o sin baseline/balance. */
+  equity?: EquityPnl | null
+  /** Modo de régimen actual: grid (lateral) · long (alcista) · cash (bajista). */
+  regimeMode?: 'grid' | 'long' | 'cash'
   rateLimits?: RateLimitsInfo
 }
 

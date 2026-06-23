@@ -15,6 +15,11 @@ function toSession(obj: Parse.Object): TradingSession {
     totalProfitBase: obj.get('totalProfitBase'),
     stopReason: obj.get('stopReason') as BotStopReason,
     configName: obj.get('configName') as GridConfigName,
+    realizedPnlUSDC: obj.get('realizedPnlUSDC'),
+    unrealizedPnlUSDC: obj.get('unrealizedPnlUSDC'),
+    equityPnlUSDC: obj.get('equityPnlUSDC'),
+    baseInventoryDelta: obj.get('baseInventoryDelta'),
+    regimeMode: obj.get('regimeMode'),
   }
 }
 
@@ -36,6 +41,11 @@ export async function saveTradingSession(
   obj.set('totalProfitBase', session.totalProfitBase)
   obj.set('stopReason', session.stopReason)
   obj.set('configName', session.configName)
+  if (session.realizedPnlUSDC !== undefined) obj.set('realizedPnlUSDC', session.realizedPnlUSDC)
+  if (session.unrealizedPnlUSDC !== undefined) obj.set('unrealizedPnlUSDC', session.unrealizedPnlUSDC)
+  if (session.equityPnlUSDC !== undefined) obj.set('equityPnlUSDC', session.equityPnlUSDC)
+  if (session.baseInventoryDelta !== undefined) obj.set('baseInventoryDelta', session.baseInventoryDelta)
+  if (session.regimeMode) obj.set('regimeMode', session.regimeMode)
 
   const saved = await obj.save()
   return toSession(saved)

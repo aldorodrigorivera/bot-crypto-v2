@@ -3,6 +3,9 @@ export const runtime = 'nodejs'
 import { NextRequest, NextResponse } from 'next/server'
 import { startBot } from '@/lib/bot/scheduler'
 import { runBacktest } from '@/lib/backtesting/engine'
+import { runMarketAnalysis } from '@/lib/analysis/market'
+import { checkGridRegime } from '@/lib/analysis/regime'
+import { REGIME_FILTER_ENABLED, REGIME_BLOCK_STRENGTH, REGIME_ADAPTIVE_ENABLED } from '@/bot.config'
 import { getAppConfig } from '@/lib/config'
 import { runtime as botRuntime } from '@/lib/runtime'
 import { logger } from '@/lib/logger'
@@ -14,6 +17,27 @@ export async function POST(req: NextRequest) {
 
   try {
     const config = getAppConfig()
+
+    // v7: Filtro de régimen (solo modo legacy). Con rebalanceo adaptativo NO se
+    // bloquea: startBot enruta al modo correcto (grid/long/cash) según el régimen.
+    if (REGIME_FILTER_ENABLED && !REGIME_ADAPTIVE_ENABLED && !body.forceStart && !body.resume) {
+      const analysis = await runMarketAnalysis(config.bot.pair)
+      const regime = checkGridRegime(analysis, REGIME_BLOCK_STRENGTH)
+      if (!regime.suitable) {
+        logger.warn('POST /api/bot/start — régimen no apto', { trend: analysis.trend, strength: analysis.trendStrength })
+        return NextResponse.json<ApiResponse>({
+          success: false,
+          error: regime.reason,
+          data: {
+            regimeBlocked: true,
+            trend: analysis.trend,
+            trendStrength: analysis.trendStrength,
+            priceVsMA20: analysis.priceVsMA20,
+            hint: 'El grid solo conviene en mercado lateral. Envía forceStart: true para arrancar de todas formas.',
+          },
+        } as ApiResponse, { status: 422 })
+      }
+    }
 
     // v3: Si BACKTEST_ENABLED y no es forceStart, validar backtest antes de arrancar
     if (config.backtest.enabled && !body.forceStart && !body.resume) {

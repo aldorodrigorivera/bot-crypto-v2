@@ -1,4 +1,8 @@
-import { fetchCurrentPrice, fetchOHLCV, fetchOrderBook, fetchRecentTrades, fetchClosedOrders, isMockMode } from '../exchange/orders'
+import { fetchCurrentPrice, fetchOHLCV, fetchOrderBook, fetchRecentTrades, fetchOpenOrders, cancelOrder, isMockMode } from '../exchange/orders'
+import {
+  INVENTORY_LIMIT_ENABLED, INVENTORY_MAX_BASE,
+  TRADING_HOURS_ENABLED, TRADING_HOURS_START_UTC, TRADING_HOURS_END_UTC,
+} from '../../bot.config'
 import type { ExchangeOrder } from '../types'
 import { runLayer1Analysis } from '../analysis/layer1-risk'
 import { runLayer2Analysis } from '../analysis/layer2-probability'
@@ -108,13 +112,36 @@ export async function runBotCycle(
       logger.debug(`Mock: simulando ${closedOrders.length} fills de ${openOrders.length} órdenes abiertas`)
     }
   } else {
+    // Detección robusta de fills: comparar contra las órdenes REALMENTE abiertas en
+    // Binance. Una orden que teníamos como 'open' y que ya no aparece abierta = se
+    // llenó (para órdenes límite, el precio de fill = el precio límite). Esto NO
+    // depende de una ventana de tiempo ni del estado en memoria previo, así que
+    // sobrevive reinicios y huecos del loop (antes se perdían fills fuera de las 2h).
+    let openOnExchange: ExchangeOrder[]
     try {
-      closedOrders = await fetchClosedOrders(pair)
+      openOnExchange = await fetchOpenOrders(pair)
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err)
       const isTimeout = msg.includes('timed out') || msg.includes('RequestTimeout')
-      logger[isTimeout ? 'warn' : 'error'](`Error obteniendo órdenes cerradas${isTimeout ? ' (timeout — reintentando en próximo ciclo)' : ''}:`, msg)
+      logger[isTimeout ? 'warn' : 'error'](`Error obteniendo órdenes abiertas${isTimeout ? ' (timeout — reintentando en próximo ciclo)' : ''}:`, msg)
       return { tradesExecuted: 0, ordersSkipped: 0, currentPrice }
+    }
+    const openIds = new Set(openOnExchange.map(o => o.id))
+    closedOrders = Array.from(runtime.activeOrders.values())
+      .filter(o => o.status === 'open' && !openIds.has(o.orderId))
+      .map(o => ({
+        id: o.orderId,
+        side: o.side,
+        price: o.price,
+        amount: o.amount,
+        filled: o.amount,
+        remaining: 0,
+        status: 'closed' as const,
+        timestamp: Date.now(),
+        symbol: pair,
+      }))
+    if (closedOrders.length > 0) {
+      logger.info(`Reconciliación: ${closedOrders.length} orden(es) llenada(s) detectada(s) (${openOnExchange.length} siguen abiertas en Binance)`)
     }
   }
 
@@ -137,6 +164,9 @@ export async function runBotCycle(
   const gridMin = runtime.botState?.gridMin ?? 0
   const gridMax = runtime.botState?.gridMax ?? 0
 
+  // v7: anti-bolsa — estado previo para detectar el cruce del tope dentro de este ciclo
+  const wasInventoryCapped = runtime.inventoryLimitReached
+
   for (const filled of newlyFilled) {
     const gridOrder = runtime.activeOrders.get(filled.id)
     if (!gridOrder) continue
@@ -147,13 +177,25 @@ export async function runBotCycle(
     await updateGridOrderStatus(filled.id, 'filled').catch(() => { })
 
     const filledSide = filled.side as 'buy' | 'sell'
+    // Precio de la compra del ciclo: preferir el entryPrice persistido en la orden
+    // (robusto a reinicios y a la ventana de 2h); fallback al lookup en memoria
+    // por compatibilidad con órdenes creadas antes de este campo.
     const pairedBuyPrice = filledSide === 'sell'
-      ? runtime.activeOrders.get(gridOrder.pairedOrderId ?? '')?.price ?? 0
+      ? gridOrder.entryPrice
+        ?? runtime.activeOrders.get(gridOrder.pairedOrderId ?? '')?.price
+        ?? 0
       : 0
 
     const profit = filledSide === 'sell' && pairedBuyPrice > 0
       ? calculateCycleProfit(pairedBuyPrice, filled.price, filled.amount)
       : 0
+
+    // v7: anti-bolsa — actualizar inventario neto de la sesión (compras suman, ventas restan)
+    runtime.sessionInventoryBase += filledSide === 'buy' ? filled.amount : -filled.amount
+    if (INVENTORY_LIMIT_ENABLED) {
+      if (runtime.sessionInventoryBase >= INVENTORY_MAX_BASE) runtime.inventoryLimitReached = true
+      else if (runtime.sessionInventoryBase <= INVENTORY_MAX_BASE * 0.8) runtime.inventoryLimitReached = false
+    }
 
     // Determinar orden opuesta
     const oppositePrice = getOppositeOrderPrice(filled.price, filledSide, gridLevels)
@@ -163,6 +205,22 @@ export async function runBotCycle(
       continue
     }
     const oppositeSide = filledSide === 'buy' ? 'sell' : 'buy'
+
+    // v7: anti-bolsa — no abrir nuevas COMPRAS si se alcanzó el tope de inventario.
+    // Las ventas siguen permitidas para poder deshacer las bolsas.
+    if (oppositeSide === 'buy' && INVENTORY_LIMIT_ENABLED && runtime.inventoryLimitReached) {
+      logger.warn(`[anti-bolsa] Tope de inventario (${INVENTORY_MAX_BASE}) alcanzado (actual ${runtime.sessionInventoryBase.toFixed(2)}) — omitiendo compra`)
+      ordersSkipped++
+      runtime.ordersSkippedToday++
+      continue
+    }
+
+    // v7: ventana horaria — fuera de horario no se abren órdenes nuevas (el riesgo sí se vigila)
+    if (!isWithinTradingHours()) {
+      ordersSkipped++
+      runtime.ordersSkippedToday++
+      continue
+    }
 
     // Capa 1
     const layer1 = runLayer1Analysis({
@@ -262,6 +320,9 @@ export async function runBotCycle(
           amount: placed.amount,
           status: 'open' as const,
           pairedOrderId: filled.id,
+          // Si la orden opuesta es una venta, su precio de entrada es el de esta
+          // compra recién llenada → permite calcular la ganancia del ciclo al cerrarse.
+          entryPrice: oppositeSide === 'sell' ? filled.price : undefined,
         }
 
         runtime.activeOrders.set(placed.id, newGridOrder)
@@ -346,5 +407,35 @@ export async function runBotCycle(
     }
   }
 
+  // v7: anti-bolsa — al CRUZAR el tope de inventario, cancelar las compras abiertas
+  // para que dejen de llenarse en la caída (las ventas se mantienen para deshacer bolsas).
+  if (INVENTORY_LIMIT_ENABLED && runtime.inventoryLimitReached && !wasInventoryCapped) {
+    const openBuys = Array.from(runtime.activeOrders.values())
+      .filter(o => o.status === 'open' && o.side === 'buy')
+    logger.warn(`[anti-bolsa] Tope de inventario cruzado (${runtime.sessionInventoryBase.toFixed(2)}/${INVENTORY_MAX_BASE} ${pair.split('/')[0]}) — cancelando ${openBuys.length} compra(s) abierta(s)`)
+    for (const o of openBuys) {
+      await cancelOrder(o.orderId, pair).catch(() => { })
+      o.status = 'cancelled'
+      await updateGridOrderStatus(o.orderId, 'cancelled').catch(() => { })
+    }
+    broadcastSSE('risk_alert', {
+      message: `Tope de inventario alcanzado (${INVENTORY_MAX_BASE} ${pair.split('/')[0]}) — compras pausadas para no acumular más bolsas`,
+      kind: 'inventory_limit',
+    })
+  }
+
   return { tradesExecuted, ordersSkipped, currentPrice }
+}
+
+/**
+ * v7: ventana horaria de operación (UTC). Si está deshabilitada, siempre true.
+ * Soporta ventanas que cruzan medianoche (ej. start=22, end=6).
+ */
+function isWithinTradingHours(): boolean {
+  if (!TRADING_HOURS_ENABLED) return true
+  const h = new Date().getUTCHours()
+  const start = TRADING_HOURS_START_UTC
+  const end = TRADING_HOURS_END_UTC
+  if (start === end) return true
+  return start < end ? h >= start && h < end : h >= start || h < end
 }
